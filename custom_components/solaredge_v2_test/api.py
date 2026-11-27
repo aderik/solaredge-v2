@@ -23,6 +23,19 @@ class PermissionError(ApiError):
     """The grant or plan does not allow a particular endpoint."""
 
 
+class RateLimitError(ApiError):
+    """SolarEdge refused the call: per-minute limit or monthly credits used up."""
+
+    def __init__(self, message, retry_after):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+# The monthly 429 carries no Retry-After and resumes at the next billing cycle,
+# whose date the API does not reveal. Rejected calls are cheap, so check a few times a day.
+MONTHLY_RETRY = 6 * 3600
+
+
 async def request(session, method, path, *, token=None, response_type=dict, **kwargs):
     """Make a bounded request without logging credentials or response bodies."""
     headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -37,6 +50,16 @@ async def request(session, method, path, *, token=None, response_type=dict, **kw
                 raise AuthError(f"SolarEdge returned HTTP {response.status}")
             if response.status == 403:
                 raise PermissionError("SolarEdge returned HTTP 403")
+            if response.status == 429:
+                try:
+                    retry_after = max(1, int(response.headers["Retry-After"]))
+                except (KeyError, ValueError):
+                    retry_after = None
+                if retry_after is not None or response.headers.get(
+                    "X-RateLimit-Remaining-Minute"
+                ) == "0":
+                    raise RateLimitError("SolarEdge per-minute limit reached", retry_after or 60)
+                raise RateLimitError("SolarEdge monthly credit limit reached", MONTHLY_RETRY)
             if response.status != 200:
                 raise ApiError(f"SolarEdge returned HTTP {response.status}")
             result = await response.json()
@@ -105,12 +128,12 @@ def measurement(value, unit, factors):
     return None
 
 
-async def get_energy(session, data, start=None):
+async def get_energy(session, data, start=None, end=None):
     """Read one production total in Wh."""
     series = await get_site_data(
         session, data, "/energy", **{
             "from": start or data["production_start"],
-            "to": datetime.now(UTC).isoformat(), "resolution": "TOTAL", "unit": "WH",
+            "to": (end or datetime.now(UTC)).isoformat(), "resolution": "TOTAL", "unit": "WH",
         },
     )
     try:
@@ -123,6 +146,37 @@ async def get_energy(session, data, start=None):
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         raise ApiError("SolarEdge returned no valid lifetime total in Wh") from None
     return value
+
+
+def quarter_hour_totals(series, start, now):
+    """Sum quarter-hour Wh samples; return (total Wh, (latest W, ISO time)) or (total, None)."""
+    if not isinstance(series, dict) or not isinstance(series.get("values"), list):
+        raise ApiError("SolarEdge returned no quarter-hour energy series")
+    samples = {}
+    for point in series["values"]:
+        try:
+            stamp = datetime.fromisoformat(point["timestamp"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        value = measurement(point.get("value"), series.get("unit"), {"WH": 1, "KWH": 1000, "MWH": 1000000})
+        if stamp.tzinfo is not None and start <= stamp <= now and value is not None:
+            samples[stamp] = value
+    total = sum(samples.values())
+    if not samples:
+        return total, None
+    latest = max(samples)
+    # Wh in one quarter hour times four is that quarter's average power in W.
+    return total, (samples[latest] * 4, latest.isoformat())
+
+
+async def get_today(session, data, today):
+    """Read today's production and latest quarter-hour power in a single call."""
+    now = datetime.now(UTC)
+    series = await get_site_data(session, data, "/energy", **{
+        "from": today.isoformat(), "to": now.isoformat(),
+        "resolution": "QUARTER_HOUR", "unit": "WH",
+    })
+    return quarter_hour_totals(series, today, now)
 
 
 async def get_current_power(session, data, serial=None):
